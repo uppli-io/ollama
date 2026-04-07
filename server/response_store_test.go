@@ -339,3 +339,120 @@ func TestResponseStoreInstructionsNotInherited(t *testing.T) {
 		t.Fatalf("expected system message first, got %s", msgs[0].Role)
 	}
 }
+
+func TestResponseStoreInject(t *testing.T) {
+	rs := NewResponseStore(100, time.Hour)
+	defer rs.Stop()
+
+	rs.storeResponse(&StoredResponse{
+		ID:             "resp_inject",
+		InputMessages:  []api.Message{{Role: "user", Content: "hello"}},
+		OutputMessages: []api.Message{{Role: "assistant", Content: "hi"}},
+		CreatedAt:      time.Now(),
+	})
+
+	pending, err := rs.Inject("resp_inject", []api.Message{
+		{Role: "user", Content: "injected msg"},
+	}, PriorityNormal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending != 1 {
+		t.Fatalf("expected 1 pending, got %d", pending)
+	}
+
+	// Inject more
+	pending, err = rs.Inject("resp_inject", []api.Message{
+		{Role: "user", Content: "second inject"},
+	}, PriorityHigh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending != 2 {
+		t.Fatalf("expected 2 pending, got %d", pending)
+	}
+}
+
+func TestResponseStoreInjectNotFound(t *testing.T) {
+	rs := NewResponseStore(100, time.Hour)
+	defer rs.Stop()
+
+	_, err := rs.Inject("resp_nonexistent", []api.Message{
+		{Role: "user", Content: "test"},
+	}, PriorityNormal)
+	if err == nil {
+		t.Fatal("expected error for nonexistent response")
+	}
+}
+
+func TestResponseStoreDrainInjectPriority(t *testing.T) {
+	rs := NewResponseStore(100, time.Hour)
+	defer rs.Stop()
+
+	rs.storeResponse(&StoredResponse{
+		ID:             "resp_drain",
+		InputMessages:  []api.Message{{Role: "user", Content: "hello"}},
+		OutputMessages: []api.Message{{Role: "assistant", Content: "hi"}},
+		CreatedAt:      time.Now(),
+	})
+
+	rs.Inject("resp_drain", []api.Message{{Role: "user", Content: "low"}}, PriorityLow)
+	rs.Inject("resp_drain", []api.Message{{Role: "user", Content: "high"}}, PriorityHigh)
+	rs.Inject("resp_drain", []api.Message{{Role: "user", Content: "normal"}}, PriorityNormal)
+
+	msgs := rs.DrainInject("resp_drain")
+	if len(msgs) != 3 {
+		t.Fatalf("expected 3 messages, got %d", len(msgs))
+	}
+
+	// Should be ordered: high, normal, low
+	expected := []string{"high", "normal", "low"}
+	for i, msg := range msgs {
+		if msg.Content != expected[i] {
+			t.Errorf("position %d: expected %q, got %q", i, expected[i], msg.Content)
+		}
+	}
+
+	// After drain, should be empty
+	if rs.PendingInjectCount("resp_drain") != 0 {
+		t.Fatal("expected 0 pending after drain")
+	}
+}
+
+func TestResponseStoreDrainInjectEmpty(t *testing.T) {
+	rs := NewResponseStore(100, time.Hour)
+	defer rs.Stop()
+
+	rs.storeResponse(&StoredResponse{
+		ID:        "resp_empty",
+		CreatedAt: time.Now(),
+	})
+
+	msgs := rs.DrainInject("resp_empty")
+	if msgs != nil {
+		t.Fatalf("expected nil for empty drain, got %v", msgs)
+	}
+}
+
+func TestResponseStorePendingInjectCount(t *testing.T) {
+	rs := NewResponseStore(100, time.Hour)
+	defer rs.Stop()
+
+	rs.storeResponse(&StoredResponse{
+		ID:        "resp_count",
+		CreatedAt: time.Now(),
+	})
+
+	if rs.PendingInjectCount("resp_count") != 0 {
+		t.Fatal("expected 0")
+	}
+
+	rs.Inject("resp_count", []api.Message{
+		{Role: "user", Content: "a"},
+		{Role: "user", Content: "b"},
+	}, PriorityNormal)
+
+	if rs.PendingInjectCount("resp_count") != 2 {
+		t.Fatalf("expected 2, got %d", rs.PendingInjectCount("resp_count"))
+	}
+}

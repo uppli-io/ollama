@@ -454,6 +454,7 @@ func ChatMiddleware() gin.HandlerFunc {
 type ResponseStoreInterface interface {
 	BuildHistory(id string) ([]api.Message, error)
 	Store(id, previousID, model, instructions string, input, output []api.Message)
+	DrainInject(id string) []api.Message
 }
 
 // generateResponseID creates an ID matching the OpenAI format: "resp_" + 32 hex chars.
@@ -586,6 +587,7 @@ func ResponsesMiddleware() gin.HandlerFunc {
 
 		// Build history from previous_response_id chain
 		var previousMessages []api.Message
+		var injectedCount int
 		if req.PreviousResponseID != nil && *req.PreviousResponseID != "" {
 			if store == nil {
 				c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, "response store not available"))
@@ -597,6 +599,14 @@ func ResponsesMiddleware() gin.HandlerFunc {
 				return
 			}
 			previousMessages = history
+
+			// Drain any injected messages from the previous response
+			injected := store.DrainInject(*req.PreviousResponseID)
+			if len(injected) > 0 {
+				previousMessages = append(previousMessages, injected...)
+				injectedCount = len(injected)
+				slog.Info("drained injected messages", "response_id", *req.PreviousResponseID, "count", injectedCount)
+			}
 		}
 
 		chatReq, err := openai.FromResponsesRequest(req, previousMessages)

@@ -30,6 +30,37 @@ func newResponseID() string {
 	return "resp_" + hex.EncodeToString(b)
 }
 
+// InjectPriority determines dequeue ordering for injected messages.
+type InjectPriority int
+
+const (
+	PriorityLow       InjectPriority = 0
+	PriorityNormal    InjectPriority = 1
+	PriorityHigh      InjectPriority = 2
+	PriorityInterrupt InjectPriority = 3
+)
+
+// ParsePriority converts a string to InjectPriority.
+func ParsePriority(s string) InjectPriority {
+	switch s {
+	case "low":
+		return PriorityLow
+	case "high":
+		return PriorityHigh
+	case "interrupt":
+		return PriorityInterrupt
+	default:
+		return PriorityNormal
+	}
+}
+
+// injectEntry is a single element in the priority queue.
+type injectEntry struct {
+	messages  []api.Message
+	priority  InjectPriority
+	timestamp time.Time
+}
+
 // StoredResponse is an immutable snapshot of a completed response.
 type StoredResponse struct {
 	ID                 string
@@ -39,6 +70,8 @@ type StoredResponse struct {
 	InputMessages      []api.Message // messages from the request input
 	OutputMessages     []api.Message // assistant response
 	CreatedAt          time.Time
+	pendingInject      []injectEntry // pending injected messages
+	injectMu           sync.Mutex
 }
 
 // ResponseStore manages stored responses for previous_response_id chaining.
@@ -159,6 +192,91 @@ func (rs *ResponseStore) BuildHistory(id string) ([]api.Message, error) {
 	}
 
 	return messages, nil
+}
+
+// Inject queues messages on a stored response for delivery at the next turn.
+func (rs *ResponseStore) Inject(id string, messages []api.Message, priority InjectPriority) (pending int, err error) {
+	rs.mu.RLock()
+	resp, ok := rs.responses[id]
+	rs.mu.RUnlock()
+
+	if !ok {
+		return 0, fmt.Errorf("%w: %s", ErrResponseNotFound, id)
+	}
+
+	resp.injectMu.Lock()
+	defer resp.injectMu.Unlock()
+
+	resp.pendingInject = append(resp.pendingInject, injectEntry{
+		messages:  messages,
+		priority:  priority,
+		timestamp: time.Now(),
+	})
+
+	total := 0
+	for _, e := range resp.pendingInject {
+		total += len(e.messages)
+	}
+	return total, nil
+}
+
+// DrainInject removes and returns all pending injected messages for a response,
+// ordered by priority (highest first), then FIFO within the same priority.
+func (rs *ResponseStore) DrainInject(id string) []api.Message {
+	rs.mu.RLock()
+	resp, ok := rs.responses[id]
+	rs.mu.RUnlock()
+
+	if !ok {
+		return nil
+	}
+
+	resp.injectMu.Lock()
+	defer resp.injectMu.Unlock()
+
+	if len(resp.pendingInject) == 0 {
+		return nil
+	}
+
+	// Sort by priority desc, then timestamp asc (FIFO within same priority)
+	entries := resp.pendingInject
+	resp.pendingInject = nil
+
+	// Simple sort — the list is typically small
+	for i := 0; i < len(entries); i++ {
+		for j := i + 1; j < len(entries); j++ {
+			if entries[j].priority > entries[i].priority ||
+				(entries[j].priority == entries[i].priority && entries[j].timestamp.Before(entries[i].timestamp)) {
+				entries[i], entries[j] = entries[j], entries[i]
+			}
+		}
+	}
+
+	var result []api.Message
+	for _, e := range entries {
+		result = append(result, e.messages...)
+	}
+	return result
+}
+
+// PendingInjectCount returns the number of pending injected messages for a response.
+func (rs *ResponseStore) PendingInjectCount(id string) int {
+	rs.mu.RLock()
+	resp, ok := rs.responses[id]
+	rs.mu.RUnlock()
+
+	if !ok {
+		return 0
+	}
+
+	resp.injectMu.Lock()
+	defer resp.injectMu.Unlock()
+
+	total := 0
+	for _, e := range resp.pendingInject {
+		total += len(e.messages)
+	}
+	return total
 }
 
 // Delete removes a response by ID.
