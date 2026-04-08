@@ -152,26 +152,34 @@ func (rs *ResponseStore) Get(id string) (*StoredResponse, error) {
 // conversation history. Messages are returned in chronological order.
 // The instructions from the chain are NOT included — the caller must supply
 // their own instructions per the OpenAI spec.
+// BuildHistory walks the chain and reconstructs history without draining injections.
 func (rs *ResponseStore) BuildHistory(id string) ([]api.Message, error) {
+	msgs, _, err := rs.BuildHistoryAndDrain(id)
+	return msgs, err
+}
+
+// BuildHistoryAndDrain walks the entire chain, reconstructs history, and drains
+// all pending injections from every response in the chain. Returns the full
+// message history and the count of injected messages drained.
+func (rs *ResponseStore) BuildHistoryAndDrain(id string) ([]api.Message, int, error) {
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
 
-	// Walk the chain backwards, collecting responses
 	var chain []*StoredResponse
 	current := id
 	seen := make(map[string]bool)
 
 	for current != "" {
 		if seen[current] {
-			return nil, fmt.Errorf("circular reference detected in response chain at %s", current)
+			return nil, 0, fmt.Errorf("circular reference detected in response chain at %s", current)
 		}
 		if len(chain) >= rs.maxChainDepth {
-			return nil, fmt.Errorf("%w: exceeded %d", ErrChainDepthExceeded, rs.maxChainDepth)
+			return nil, 0, fmt.Errorf("%w: exceeded %d", ErrChainDepthExceeded, rs.maxChainDepth)
 		}
 
 		resp, ok := rs.responses[current]
 		if !ok {
-			return nil, fmt.Errorf("%w: %s", ErrResponseNotFound, current)
+			return nil, 0, fmt.Errorf("%w: %s", ErrResponseNotFound, current)
 		}
 
 		seen[current] = true
@@ -179,19 +187,41 @@ func (rs *ResponseStore) BuildHistory(id string) ([]api.Message, error) {
 		current = resp.PreviousResponseID
 	}
 
-	// Reverse to get chronological order
 	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
 		chain[i], chain[j] = chain[j], chain[i]
 	}
 
-	// Build message history: [input1, output1, input2, output2, ...]
 	var messages []api.Message
+	injectedCount := 0
+
 	for _, resp := range chain {
 		messages = append(messages, resp.InputMessages...)
 		messages = append(messages, resp.OutputMessages...)
+
+		// Drain injections from this response in the chain
+		resp.injectMu.Lock()
+		if len(resp.pendingInject) > 0 {
+			entries := resp.pendingInject
+			resp.pendingInject = nil
+
+			for i := 0; i < len(entries); i++ {
+				for j := i + 1; j < len(entries); j++ {
+					if entries[j].priority > entries[i].priority ||
+						(entries[j].priority == entries[i].priority && entries[j].timestamp.Before(entries[i].timestamp)) {
+						entries[i], entries[j] = entries[j], entries[i]
+					}
+				}
+			}
+
+			for _, e := range entries {
+				messages = append(messages, e.messages...)
+				injectedCount += len(e.messages)
+			}
+		}
+		resp.injectMu.Unlock()
 	}
 
-	return messages, nil
+	return messages, injectedCount, nil
 }
 
 // Inject queues messages on a stored response for delivery at the next turn.

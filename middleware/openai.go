@@ -452,9 +452,8 @@ func ChatMiddleware() gin.HandlerFunc {
 // ResponseStoreInterface is used to decouple middleware from the server package.
 // The concrete implementation lives in server.ResponseStore.
 type ResponseStoreInterface interface {
-	BuildHistory(id string) ([]api.Message, error)
+	BuildHistoryAndDrain(id string) (messages []api.Message, injectedCount int, err error)
 	Store(id, previousID, model, instructions string, input, output []api.Message)
-	DrainInject(id string) []api.Message
 }
 
 // generateResponseID creates an ID matching the OpenAI format: "resp_" + 32 hex chars.
@@ -585,27 +584,21 @@ func ResponsesMiddleware() gin.HandlerFunc {
 			store, _ = val.(ResponseStoreInterface)
 		}
 
-		// Build history from previous_response_id chain
+		// Build history from previous_response_id chain + drain injections
 		var previousMessages []api.Message
-		var injectedCount int
 		if req.PreviousResponseID != nil && *req.PreviousResponseID != "" {
 			if store == nil {
 				c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, "response store not available"))
 				return
 			}
-			history, err := store.BuildHistory(*req.PreviousResponseID)
+			history, injected, err := store.BuildHistoryAndDrain(*req.PreviousResponseID)
 			if err != nil {
 				c.AbortWithStatusJSON(http.StatusNotFound, openai.NewError(http.StatusNotFound, fmt.Sprintf("previous response not found: %v", err)))
 				return
 			}
 			previousMessages = history
-
-			// Drain any injected messages from the previous response
-			injected := store.DrainInject(*req.PreviousResponseID)
-			if len(injected) > 0 {
-				previousMessages = append(previousMessages, injected...)
-				injectedCount = len(injected)
-				slog.Info("drained injected messages", "response_id", *req.PreviousResponseID, "count", injectedCount)
+			if injected > 0 {
+				slog.Info("drained injected messages", "response_id", *req.PreviousResponseID, "count", injected)
 			}
 		}
 
